@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blobforge"
+version = "0.1.0"
+description = "Portable, transactional SQLite archives for small files"
+requires-python = ">=3.10"
+dependencies = []
+readme = "README.md"
+
+[project.scripts]
+blobforge = "blobforge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["blobforge*"]

@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+*.bf
+*.bf-journal
+*.bf-wal
+*.bf-shm
