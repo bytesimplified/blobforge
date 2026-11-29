@@ -1,175 +1,125 @@
-"""Transactional, content-addressed archives backed by SQLite."""
+"""Public transactional archive API."""
 from contextlib import closing
 from fnmatch import fnmatchcase
 from hashlib import sha256
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import sqlite3
+from typing import TypedDict
 
-APPLICATION_ID = 0x42464F52
-MAX_BYTES = 64 * 1024 * 1024
-
-SCHEMA = """
-CREATE TABLE blobs (
-    digest TEXT PRIMARY KEY,
-    data BLOB NOT NULL
-);
-CREATE TABLE entries (
-    path TEXT PRIMARY KEY,
-    digest TEXT NOT NULL REFERENCES blobs(digest),
-    size INTEGER NOT NULL CHECK (size >= 0)
-);
-CREATE INDEX entries_digest ON entries(digest);
-PRAGMA application_id = 1111904082;
-PRAGMA user_version = 1;
-"""
+from . import database, objects, paths
+from .objects import MAX_BYTES, MAX_FILES, MAX_TOTAL_BYTES
 
 
-def safe_name(name):
-    p = PurePosixPath(name)
-    if (not name or p.is_absolute() or "\\" in name or ":" in name
-            or any(part in ("", ".", "..") for part in name.split("/"))
-            or any(ord(c) < 32 for c in name)):
-        raise ValueError(f"unsafe archive path: {name!r}")
-    return p
+class Entry(TypedDict):
+    path: str
+    size: int
+    sha256: str
 
 
 class Archive:
-    def __init__(self, path):
+    def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
 
     @classmethod
-    def create(cls, path):
+    def create(cls, path: str | Path) -> "Archive":
         archive = cls(path)
-        with archive.path.open("xb"):
-            pass
-        try:
-            with closing(sqlite3.connect(archive.path)) as db:
-                db.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")
-        except Exception:
-            archive.path.unlink(missing_ok=True)
-            raise
+        database.create(archive.path)
         return archive
 
-    def _connect(self, readonly=False):
-        mode = "ro" if readonly else "rw"
-        db = sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True,
-                             timeout=30)
-        try:
-            if (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-                    or db.execute("PRAGMA user_version").fetchone()[0] != 1):
-                raise ValueError("not a supported BlobForge archive")
-            db.execute("PRAGMA foreign_keys = ON")
-            if not readonly:
-                db.execute("PRAGMA synchronous = FULL")
-            return db
-        except Exception:
-            db.close()
-            raise
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        return database.connect(self.path, readonly=readonly)
 
-    @staticmethod
-    def _gc(db):
-        db.execute("DELETE FROM blobs WHERE NOT EXISTS "
-                   "(SELECT 1 FROM entries WHERE entries.digest = blobs.digest)")
+    def format_version(self) -> int:
+        with closing(self._connect(readonly=True)) as db:
+            return database.version(db)
 
-    def pack(self, directory, *, replace=False, max_bytes=MAX_BYTES):
-        """Import regular files atomically. Existing names require replace=True."""
-        root = Path(directory).resolve(strict=True)
+    def migrate(self) -> int:
+        return database.migrate(self.path)
+
+    def recover(self) -> list[str]:
+        """Open writable to allow SQLite hot-journal recovery, then verify."""
+        with closing(database.connect(self.path, allow_legacy=True)) as db:
+            with database.transaction(db, write=True):
+                pass
+        return self.verify()
+
+    def pack(self, directory: str | Path, *, replace: bool = False,
+             max_bytes: int = MAX_BYTES, max_files: int = MAX_FILES,
+             max_total_bytes: int = MAX_TOTAL_BYTES) -> int:
+        root = paths.canonical_root(Path(directory))
+        root = root.resolve(strict=True)
         if not root.is_dir():
             raise ValueError("source must be a directory")
         if self.path.is_relative_to(root):
             raise ValueError("archive must be outside source directory")
-        if max_bytes < 0:
-            raise ValueError("max_bytes must be nonnegative")
-        count = 0
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            for path in sorted(root.rglob("*")):
-                if path.is_symlink() or not path.is_file():
-                    continue
+        objects.validate_limits(max_bytes, max_files, max_total_bytes)
+        count = total = 0
+        with closing(self._connect()) as db, database.transaction(db, write=True):
+            for path in paths.source_files(root):
                 name = path.relative_to(root).as_posix()
-                safe_name(name)
-                with path.open("rb") as stream:
-                    data = stream.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise ValueError(f"file exceeds limit: {name}")
-                digest = sha256(data).hexdigest()
-                db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                           (digest, data))
-                if replace:
-                    db.execute("INSERT INTO entries VALUES (?, ?, ?) "
-                               "ON CONFLICT(path) DO UPDATE SET "
-                               "digest=excluded.digest, size=excluded.size",
-                               (name, digest, len(data)))
-                else:
-                    db.execute("INSERT INTO entries VALUES (?, ?, ?)",
-                               (name, digest, len(data)))
+                paths.safe_name(name, portable=True)
+                if count >= max_files:
+                    raise ValueError("file count limit exceeded")
+                data = paths.read_regular(path, min(max_bytes, max_total_bytes - total))
+                total += len(data)
+                objects.store(db, name, data, replace)
                 count += 1
-            self._gc(db)
+            paths.validate_names(p for (p,) in db.execute("SELECT path FROM entries"))
+            objects.collect(db)
         return count
 
-    def entries(self, pattern="*"):
+    def entries(self, pattern: str = "*") -> list[Entry]:
         with closing(self._connect(readonly=True)) as db:
-            return [dict(path=p, size=s, sha256=d)
+            return [Entry(path=p, size=s, sha256=d)
                     for p, s, d in db.execute(
                         "SELECT path, size, digest FROM entries ORDER BY path")
                     if fnmatchcase(p, pattern)]
 
-    def read(self, name):
-        safe_name(name)
-        with closing(self._connect(readonly=True)) as db:
-            row = db.execute("SELECT data, size, entries.digest FROM entries "
-                             "JOIN blobs USING(digest) WHERE path=?", (name,)).fetchone()
-            if row is None:
-                raise KeyError(name)
-            data, size, digest = row
-            if len(data) != size or sha256(data).hexdigest() != digest:
-                raise ValueError(f"corrupt object: {name}")
-            return data
+    def read(self, name: str, *, max_bytes: int = objects.MAX_FILE_BYTES) -> bytes:
+        paths.safe_name(name)
+        objects.validate_limits(max_bytes, 0, 0)
+        with closing(self._connect(readonly=True)) as db, database.transaction(db):
+            return objects.load(db, name, max_bytes)
 
-    def extract(self, directory, pattern="*"):
-        """Extract matching files to a trusted directory; never overwrite."""
-        root = Path(directory).resolve()
-        count = 0
-        with closing(self._connect(readonly=True)) as db:
-            db.execute("BEGIN")
-            rows = db.execute("SELECT path, data, size, entries.digest FROM entries "
-                              "JOIN blobs USING(digest) ORDER BY path")
-            for name, data, size, digest in rows:
+    def extract(self, directory: str | Path, pattern: str = "*", *,
+                max_bytes: int = objects.MAX_FILE_BYTES, max_files: int = MAX_FILES,
+                max_total_bytes: int = MAX_TOTAL_BYTES) -> int:
+        root = paths.canonical_root(Path(directory))
+        objects.validate_limits(max_bytes, max_files, max_total_bytes)
+        with closing(self._connect(readonly=True)) as db, database.transaction(db):
+            names: list[str] = []
+            total = 0
+            for name, size, actual in db.execute(
+                "SELECT path, size, length(data) FROM entries LEFT JOIN blobs USING(digest)"
+            ):
                 if not fnmatchcase(name, pattern):
                     continue
-                parts = safe_name(name).parts
-                target = root.joinpath(*parts)
-                if not target.resolve().is_relative_to(root):
-                    raise ValueError(f"unsafe extraction target: {name}")
-                current = root
-                for part in parts:
-                    current = current / part
-                    if current.is_symlink():
-                        raise ValueError(f"symlink extraction target: {name}")
-                if len(data) != size or sha256(data).hexdigest() != digest:
+                if not isinstance(size, int) or size < 0 or size != actual:
                     raise ValueError(f"corrupt object: {name}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open("xb") as stream:
-                    try:
-                        stream.write(data)
-                    except Exception:
-                        target.unlink(missing_ok=True)
-                        raise
-                count += 1
-        return count
+                total += size
+                if size > max_bytes or total > max_total_bytes or len(names) >= max_files:
+                    raise ValueError("extraction resource limit exceeded")
+                names.append(name)
+            paths.validate_names(iter(names))
+            for name in names:
+                target = root.joinpath(*paths.safe_name(name, portable=True).parts)
+                paths.check_ancestors(target)
+                if target.exists():
+                    raise FileExistsError(target)
+            for name in sorted(names):
+                paths.extract_file(root, name, objects.load(db, name, max_bytes))
+            return len(names)
 
-    def remove(self, pattern):
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+    def remove(self, pattern: str) -> int:
+        with closing(self._connect()) as db, database.transaction(db, write=True):
             names = [p for (p,) in db.execute("SELECT path FROM entries")
                      if fnmatchcase(p, pattern)]
             db.executemany("DELETE FROM entries WHERE path=?", ((p,) for p in names))
-            self._gc(db)
-        return len(names)
+            objects.collect(db)
+            return len(names)
 
-    def stats(self):
-        with closing(self._connect(readonly=True)) as db:
-            db.execute("BEGIN")
+    def stats(self) -> dict[str, int]:
+        with closing(self._connect(readonly=True)) as db, database.transaction(db):
             count, logical = db.execute(
                 "SELECT count(*), coalesce(sum(size),0) FROM entries").fetchone()
             unique, physical = db.execute(
@@ -178,26 +128,33 @@ class Archive:
                         unique_payload_bytes=physical, deduplicated_bytes=logical-physical,
                         archive_bytes=self.path.stat().st_size)
 
-    def verify(self):
-        errors = []
-        with closing(self._connect(readonly=True)) as db:
-            db.execute("BEGIN")
+    def verify(self) -> list[str]:
+        errors: list[str] = []
+        with closing(self._connect(readonly=True)) as db, database.transaction(db):
             errors.extend(row[0] for row in db.execute("PRAGMA integrity_check")
                           if row[0] != "ok")
             errors.extend(str(row) for row in db.execute("PRAGMA foreign_key_check"))
-            for digest, data in db.execute("SELECT digest, data FROM blobs"):
+            for digest, size, kind in db.execute("SELECT digest, length(data), typeof(data) FROM blobs"):
+                if kind != "blob" or size > objects.MAX_FILE_BYTES:
+                    errors.append(f"invalid or oversized blob: {digest}")
+                    continue
+                data = db.execute("SELECT data FROM blobs WHERE digest=?", (digest,)).fetchone()[0]
                 if sha256(data).hexdigest() != digest:
                     errors.append(f"hash mismatch: {digest}")
             for name, size, actual in db.execute(
-                    "SELECT path, size, length(data) FROM entries JOIN blobs USING(digest)"):
+                    "SELECT path, size, length(data) FROM entries LEFT JOIN blobs USING(digest)"):
                 try:
-                    safe_name(name)
+                    paths.safe_name(name)
                 except ValueError as exc:
                     errors.append(str(exc))
                 if size != actual:
                     errors.append(f"size mismatch: {name}")
+            try:
+                paths.validate_names(p for (p,) in db.execute("SELECT path FROM entries"))
+            except ValueError as exc:
+                errors.append(str(exc))
         return errors
 
-    def compact(self):
+    def compact(self) -> None:
         with closing(self._connect()) as db:
             db.execute("VACUUM")
